@@ -121,12 +121,18 @@ def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_i
                  module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None,
-                 indexer_zigzag_min_length: int | None = None) -> nn.Module:
+                 indexer_zigzag_min_length: int | None = None,
+                 preserve_indexer_kl_inputs: bool = False,
+                 dsa_layerwise_indexer_backward: bool = False) -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
     del module_fqn, indexer_load_balance, main_kv_comm, indexer_balance_block_size, indexer_zigzag_min_length
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else CompressedSparseAttention2Module)
-    return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops)
+    return implementation(
+        module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
+        preserve_indexer_kl_inputs=preserve_indexer_kl_inputs,
+        dsa_layerwise_indexer_backward=dsa_layerwise_indexer_backward,
+    )
 
 
 _reference = partial(_build_local, use_fused_ops=False)
@@ -142,6 +148,8 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         use_fused_ops: bool = False, indexer_load_balance: str = "none",
         main_kv_comm: str = "all_gather", indexer_balance_block_size: int | None = None,
         indexer_zigzag_min_length: int | None = None,
+        preserve_indexer_kl_inputs: bool = False,
+        dsa_layerwise_indexer_backward: bool = False,
 ) -> nn.Module:
     """Build complete CSA2, choosing CP automatically from the job's existing mesh.
 
@@ -157,6 +165,10 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         main_kv_comm: all_gather or document-prefix all_to_all_v.
         indexer_balance_block_size: Greedy/hybrid task size, defaulting to 2048.
         indexer_zigzag_min_length: Hybrid-only long-document threshold in raw tokens.
+        preserve_indexer_kl_inputs: Exclude Indexer and KL from non-reentrant
+            replay and keep the tensors saved by their backward.
+        dsa_layerwise_indexer_backward: Drain shared Indexer groups during an
+            eager Trainer microstep, including isolated HSDP Indexer units.
     """
     return build_family(
         CompressedSparseAttention2, config=config, module=module, layer_idx=layer_idx,
@@ -164,6 +176,8 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
+        preserve_indexer_kl_inputs=preserve_indexer_kl_inputs,
+        dsa_layerwise_indexer_backward=dsa_layerwise_indexer_backward,
     )
 
 

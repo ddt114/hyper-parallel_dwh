@@ -1206,6 +1206,8 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             **kwargs,
         )
         hidden_states, pre_mix = decoder_outputs[:2]
+        if shared_state.indexer_losses:
+            raise RuntimeError("V4.1 decoder ended with unfinished Indexer backward groups")
         hidden_states = self.norm(_hc_pre(hidden_states, pre_mix))
         return MoeModelOutputWithPast(last_hidden_state=hidden_states)
 

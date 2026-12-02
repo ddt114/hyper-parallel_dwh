@@ -83,7 +83,12 @@ def get_fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
         fqn for fqn in module_by_fqn
         if fqn.startswith("dspark.stages.") and fqn.count(".") == 2
     )
-    return _get_visual_fsdp_wrap_modules(model) + engram_units + drafter_units
+    early_indexers = []
+    for fqn, module in module_by_fqn.items():
+        if getattr(module, "dsa_layerwise_indexer_backward", False) and module.is_index_source:
+            module.indexer._hp_early_backward_unit = True
+            early_indexers.append(f"{fqn}.indexer")
+    return _get_visual_fsdp_wrap_modules(model) + engram_units + drafter_units + tuple(early_indexers)
 
 
 def get_fsdp_excluded_subtrees(model: Any) -> tuple[str, ...]:
@@ -119,7 +124,7 @@ def get_fsdp_execution_order(
     )
     for layer_fqn in layer_fqns:
         execution_order.append(layer_fqn)
-        for suffix in ("engram.embed", "engram.wkv", "mlp.experts"):
+        for suffix in ("engram.embed", "engram.wkv", "self_attn.indexer", "mlp.experts"):
             child_fqn = f"{layer_fqn}.{suffix}"
             if child_fqn in selected_fqns:
                 execution_order.append(child_fqn)

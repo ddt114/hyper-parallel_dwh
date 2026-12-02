@@ -29,6 +29,10 @@ def _enable_indexer_selection_exclude(module: Any, configured: set[int]) -> None
     if isinstance(module, CheckpointExcludeWrapper):
         return
     if getattr(module, "is_index_source", False):
+        if getattr(module, "has_preserved_indexer_region", False):
+            return
+        if getattr(module, "dsa_layerwise_indexer_backward", False):
+            raise ValueError("Early backward in recomputed attention requires preserved Indexer and KL inputs")
         indexer = getattr(module, "indexer", None)
         enable = getattr(indexer, "enable_selection_exclude", None)
         if callable(enable) and id(indexer) not in configured:

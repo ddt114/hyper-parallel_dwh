@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import DefaultDeviceType
 from hyper_parallel.core.dtensor.placement_types import Shard
 
 from hyper_parallel.components.functional import sparse_flash_mla as attention_ops
@@ -41,6 +42,8 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2 im
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     reference_sparse_attention,
 )
+from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper, checkpoint_wrapper
+from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.distributed.context_parallel.indexer_balance import indexer_task_plan, indexer_route
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import document_prefix_route, sliding_window_route
 from hyper_parallel.trainer.config import PlanOverride, ReplaceAction, Target, entries_to_module_replacements
@@ -70,7 +73,108 @@ def _source(index_source=False):
 
 
 class TestSharedCompressedFusionPolicy(unittest.TestCase):
-    """Explicit fusion must either run native code or explain why it cannot."""
+    """Check fusion dispatch and independent Indexer backward."""
+
+    def test_early_indexer_group_uses_one_backward_and_the_microstep_scale(self):
+        """Both consumers of the shared Indexer key contribute to one backward."""
+        parameter = torch.tensor(2.0, requires_grad=True)
+        key = parameter.square()
+        gradients = []
+        key.register_hook(gradients.append)
+        shared = attention_impl.SharedCompressedAttentionState()
+        topk = torch.tensor([0])
+        teacher = torch.ones(1)
+        shared.publish_index_key(0, key)
+        shared.publish_topk_indices(0, topk)
+        shared.publish_compressed_kv(0, teacher)
+
+        with aux_loss_scale_context(forward_scale=torch.tensor(3.0)):
+            shared.backward_indexer_group(0, key * 2, last=False)
+            self.assertIsNone(parameter.grad)
+            self.assertIs(shared.require_index_key(0, 1), key)
+            shared.backward_indexer_group(0, key * 5, last=True)
+
+        self.assertFalse(shared.indexer_losses)
+        self.assertFalse(shared.index_key_by_source)
+        self.assertIs(shared.require_topk_indices(0, 2), topk)
+        self.assertIs(shared.require_compressed_kv(0, 2), teacher)
+        self.assertEqual(len(gradients), 1)
+        torch.testing.assert_close(parameter.grad, torch.tensor(84.0))
+
+    def test_indexer_kl_preservation_excludes_objective_from_replay(self):
+        """The CSA2 option preserves the KL backward without replaying its body."""
+        previous = DefaultDeviceType.get_device_type()
+        DefaultDeviceType.set_device_type("cpu")
+        self.addCleanup(DefaultDeviceType.set_device_type, previous)
+        student = torch.ones(1, 1, 1, requires_grad=True)
+        query = torch.ones_like(student, requires_grad=True)
+        states = SimpleNamespace(
+            index_query=student, index_key=student.detach(), merge_weight=student.detach(),
+            topk_indices=torch.zeros_like(student, dtype=torch.int32),
+        )
+
+        def objective(index_query, *_args, **_kwargs):
+            return index_query.square().sum()
+
+        with patch.object(attention_impl, "shared_compressed_indexer_kl_loss", side_effect=objective) as kl:
+            module = CompressedSparseAttention2(module=_source(True), preserve_indexer_kl_inputs=True)
+
+            def forward(value):
+                output = module._apply_indexer_loss(  # pylint: disable=protected-access
+                    states, value, states.index_key, ((0, 1, 0, 1, 0),),
+                )
+                return output.square().sum()
+
+            checkpoint_wrapper(forward)(query).backward()
+        kl.assert_called_once()
+        torch.testing.assert_close(student.grad, torch.full_like(student, 2))
+        torch.testing.assert_close(query.grad, torch.full_like(query, 2))
+
+    def test_indexer_backward_switch_preserves_gradients(self):
+        """The switch changes when Indexer gradients arrive under checkpointing."""
+        previous = DefaultDeviceType.get_device_type()
+        DefaultDeviceType.set_device_type("cpu")
+        self.addCleanup(DefaultDeviceType.set_device_type, previous)
+
+        def run(early):
+            source = _source(True)
+            source.config.v41_kv_source_layer_ids = (0,)
+            source.config.v41_index_source_layer_ids = (0,)
+            module = CompressedSparseAttention2(module=source, dsa_layerwise_indexer_backward=early)
+            student = nn.Parameter(torch.ones(1, 1, 1))
+            query = nn.Parameter(torch.ones_like(student))
+            states = SimpleNamespace(
+                index_query=student, index_key=student.detach(), merge_weight=student.detach(),
+                topk_indices=torch.zeros_like(student, dtype=torch.int32),
+            )
+            shared = attention_impl.SharedCompressedAttentionState()
+
+            def attention(value):
+                return module._apply_indexer_loss(
+                    states, value, states.index_key, ((0, 1, 0, 1, 0),), shared_state=shared,
+                )
+
+            excluded = checkpoint_exclude_wrapper(attention, preserve_inputs=True)
+
+            def forward(value):
+                return excluded(value + 1).square().sum()
+
+            with patch.object(attention_impl, "shared_compressed_indexer_kl_loss",
+                              side_effect=lambda index_query, *_args, **_kwargs: index_query.square().sum()) as kl:
+                with aux_loss_scale_context(forward_scale=torch.tensor(3.0)):
+                    loss = checkpoint_wrapper(forward)(query)
+                    self.assertEqual(student.grad is not None, early)
+                    self.assertIsNone(query.grad)
+                    bind_aux_loss_scale(loss)
+                    (3 * loss).backward()
+            kl.assert_called_once()
+            return loss.detach(), student.grad, query.grad
+
+        baseline = run(False)
+        actual = run(True)
+        torch.testing.assert_close(actual, baseline)
+        torch.testing.assert_close(actual[1], torch.full_like(actual[1], 6))
+        torch.testing.assert_close(actual[2], torch.full_like(actual[2], 12))
 
     # Check internal dispatch boundaries before optional device kernels execute.
     # pylint: disable=protected-access

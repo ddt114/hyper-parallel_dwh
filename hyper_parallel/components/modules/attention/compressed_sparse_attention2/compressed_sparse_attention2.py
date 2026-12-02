@@ -23,12 +23,16 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, backward_aux_losses
 from hyper_parallel.components.functional.sparse_flash_mla import (
     supports_fused_attention_inputs, sparse_flash_mla,
 )
+from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
+from hyper_parallel.core.activation_memory.checkpoint_exclude import (
+    in_checkpoint_exclusion, preserves_checkpoint_inputs,
+)
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
-from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
+from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state, is_recomputing
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer
@@ -69,12 +73,9 @@ class SharedCompressedAttentionState:
     Publication returns False during replay without replacing an entry.
     Validation observes actual publications through that result.
 
-    Nothing drops an entry early. The state travels into every layer as one of
-    the checkpoint region's inputs, so the graph keeps it alive from the forward
-    pass to the end of backward, and a layer whose forward is recomputed reads
-    its entries a second time there. A published entry therefore has to stay
-    readable until backward is done with every consumer, which is also why the
-    publishers skip their write while recomputing.
+    The main attention banks and Top-K stay readable during replay. An early
+    Indexer group can release its separate key bank at its last consumer,
+    because its Indexer producers are excluded from replay.
     """
 
     compressed_kv_by_source: dict[int, torch.Tensor] = field(default_factory=dict)
@@ -82,6 +83,20 @@ class SharedCompressedAttentionState:
     topk_indices_by_source: dict[int, torch.Tensor] = field(default_factory=dict)
     candidate_blocks_by_source: dict[int, torch.Tensor] = field(default_factory=dict)
     compressed_kv_offsets: dict[int, int] = field(default_factory=dict)
+    indexer_losses: dict[int, list[torch.Tensor]] = field(default_factory=dict)
+    indexer_schedulers: dict[int, list[Any]] = field(default_factory=dict)
+
+    def backward_indexer_group(
+            self, source: int, loss: torch.Tensor, *, last: bool, scheduler: Any = None,
+    ) -> None:
+        """Accumulate one shared-key objective and drain it at its last consumer."""
+        losses = self.indexer_losses.setdefault(source, [])
+        losses.append(loss)
+        if scheduler is not None:
+            self.indexer_schedulers.setdefault(source, []).append(scheduler)
+        if last:
+            backward_aux_losses(self.indexer_losses.pop(source), self.indexer_schedulers.pop(source, None))
+            self.index_key_by_source.pop(source, None)
 
     @staticmethod
     def _require(
@@ -308,12 +323,18 @@ class CompressedSparseAttention2Module(nn.Module):
             layer_idx: int = 0,
             replace_indexer: bool = True,
             use_fused_ops: bool = False,
+            preserve_indexer_kl_inputs: bool = False,
+            dsa_layerwise_indexer_backward: bool = False,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
             raise ValueError("CSA2 requires exactly one of config or module")
         if not isinstance(use_fused_ops, bool):
             raise ValueError("use_fused_ops must be a bool")
+        if not isinstance(preserve_indexer_kl_inputs, bool):
+            raise ValueError("preserve_indexer_kl_inputs must be a bool")
+        if not isinstance(dsa_layerwise_indexer_backward, bool):
+            raise ValueError("dsa_layerwise_indexer_backward must be a bool")
         if module is None:
             module = _build_parameters(config, layer_idx)
         super().__init__()
@@ -346,6 +367,27 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.use_fused_ops = use_fused_ops
+        self.dsa_layerwise_indexer_backward = dsa_layerwise_indexer_backward
+        self._last_indexer_in_group = False
+        if dsa_layerwise_indexer_backward and self.is_index_source:
+            group_sources = self.config.v41_kv_source_layer_ids
+            next_source = min((layer for layer in group_sources if layer > self.layer_idx), default=float("inf"))
+            self._last_indexer_in_group = not any(
+                self.layer_idx < layer < next_source for layer in self.config.v41_index_source_layer_ids
+            )
+        indexer_kl_objective = (
+            checkpoint_exclude_wrapper(shared_compressed_indexer_kl_loss, preserve_inputs=True)
+            if preserve_indexer_kl_inputs else None
+        )
+        indexer_exclusion = (
+            checkpoint_exclude_wrapper(self._call_indexer, preserve_inputs=True)
+            if preserve_indexer_kl_inputs and self.is_index_source else None
+        )
+        # These execution-only wrappers own no parameters or buffers. Keep
+        # CSA2's registered checkpoint names identical across the switches.
+        object.__setattr__(self, "_indexer_kl_objective", indexer_kl_objective)
+        object.__setattr__(self, "_indexer_exclusion", indexer_exclusion)
+        self.has_preserved_indexer_region = indexer_exclusion is not None
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
         # Children are adopted by identity; preserve their individual training modes.
@@ -545,9 +587,12 @@ class CompressedSparseAttention2Module(nn.Module):
         """Run the indexer on index-source layers and publish its forward outputs."""
         if not self.is_index_source:
             return None
+        exclude = (self._indexer_exclusion
+                   if get_recompute_state() is not None and not in_checkpoint_exclusion() else None)
+        reuse_indexer = exclude is not None and is_recomputing()
         index_key = (
             None
-            if self.indexer.owns_key
+            if self.indexer.owns_key or reuse_indexer
             else shared_state.require_index_key(self.kv_source_layer_idx, self.layer_idx)
         )
         candidate_blocks = (
@@ -555,14 +600,25 @@ class CompressedSparseAttention2Module(nn.Module):
                 self.candidate_source_layer_idx,
                 self.layer_idx,
             )
-            if self.indexer.uses_candidates else None
+            if self.indexer.uses_candidates and not reuse_indexer else None
         )
-        indexer_output = self.indexer(
+        compress_embeddings = position_embeddings["compress"]
+        if self.dsa_layerwise_indexer_backward:
+            # HSDP groups differentiable inputs in one autograd hook. Isolate
+            # the trunk before those hooks see the Indexer call.
+            hidden_states = hidden_states.detach()
+            query_residual = query_residual.detach()
+            if latent is not None:
+                latent = latent.detach()
+            compress_embeddings = tuple(tensor.detach() for tensor in compress_embeddings)
+            if key_position_embeddings is not None:
+                key_position_embeddings = tuple(tensor.detach() for tensor in key_position_embeddings)
+        indexer_output = (exclude if exclude is not None else self._call_indexer)(
             hidden_states,
             query_residual,
             latent,
-            position_embeddings["compress"],
-            prepare_attention=prepare_attention,
+            compress_embeddings,
+            prepare_attention=prepare_attention if exclude is None else None,
             index_key=index_key,
             candidate_blocks=candidate_blocks,
             reduce_sum=self.head_reducer(),
@@ -574,6 +630,9 @@ class CompressedSparseAttention2Module(nn.Module):
             document_lengths=document_lengths,
             causal_upper=document.causal_upper,
         )
+        if exclude is not None and prepare_attention is not None:
+            # Main Q/KV must remain in the trunk's replay tape in both passes.
+            prepare_attention()
         if self.indexer.owns_key:
             shared_state.publish_index_key(self.layer_idx, indexer_output.index_key)
         shared_state.publish_topk_indices(self.layer_idx, indexer_output.topk_indices)
@@ -583,6 +642,10 @@ class CompressedSparseAttention2Module(nn.Module):
                 indexer_output.candidate_blocks,
             )
         return indexer_output
+
+    def _call_indexer(self, *args: Any, **kwargs: Any) -> Any:
+        """Resolve the Indexer after FSDP and activation wrappers are installed."""
+        return self.indexer(*args, **kwargs)
 
     def _build_sparse_indices(
             self,
@@ -619,6 +682,7 @@ class CompressedSparseAttention2Module(nn.Module):
             compressed_kv: torch.Tensor | None,
             query_segments: tuple,
             main_key_offset: int = 0,
+            shared_state: SharedCompressedAttentionState | None = None,
     ) -> torch.Tensor:
         """Auto-scale the query by the indexer KL loss when configured."""
         if (
@@ -637,7 +701,10 @@ class CompressedSparseAttention2Module(nn.Module):
                 selected = torch.where(selected >= 0, selected - main_key_offset, -1)
                 query_segments = tuple((s, e, ks-main_key_offset, ke-main_key_offset, residual)
                                        for s, e, ks, ke, residual in query_segments)
-            indexer_loss = shared_compressed_indexer_kl_loss(
+            objective = self._indexer_kl_objective
+            if objective is None or in_checkpoint_exclusion():
+                objective = shared_compressed_indexer_kl_loss
+            indexer_loss = objective(
                 indexer_output.index_query,
                 index_key,
                 indexer_output.merge_weight,
@@ -653,7 +720,19 @@ class CompressedSparseAttention2Module(nn.Module):
                 query_segments=query_segments,
                 use_fused=self.use_fused_ops,
             )
-            query = aux_loss_auto_scale(query, indexer_loss)
+            if self.dsa_layerwise_indexer_backward and torch.is_grad_enabled():
+                if is_recomputing():
+                    return query
+                if shared_state is None or (
+                        get_recompute_state() is not None and not preserves_checkpoint_inputs()
+                        and (self._indexer_exclusion is None or self._indexer_kl_objective is None)):
+                    raise RuntimeError("Early Indexer backward requires preserved Indexer and KL inputs")
+                shared_state.backward_indexer_group(
+                    self.kv_source_layer_idx, indexer_loss, last=self._last_indexer_in_group,
+                    scheduler=getattr(self.indexer, "hsdp_scheduler", None),
+                )
+            else:
+                query = aux_loss_auto_scale(query, indexer_loss)
         return query
 
     def _run_sparse_attention(
@@ -734,7 +813,7 @@ class CompressedSparseAttention2Module(nn.Module):
             selected = shared.require_topk_indices(self.index_source_layer_idx, self.layer_idx)
             main_offset = shared.compressed_kv_offsets.get(self.kv_source_layer_idx, 0)
         query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
-                                        document.query_segments, main_offset)
+                                        document.query_segments, main_offset, shared)
         output = self._run_sparse_attention(
             query, inputs.key_value, compressed, selected, document.query_offset, document.global_length,
             document.segment_starts, document.query_segments, inputs.raw_key_offset, main_offset,
